@@ -5,13 +5,16 @@ import "src/utils/KernelUtils.sol";
 
 // ######################## ~ ERRORS ~ ########################
 
+// KERNEL ADAPTER
+
+error KernelAdapter_OnlyKernel(address caller_);
+
 // MODULE
 
 error Module_PolicyNotAuthorized(address policy_);
 
 // POLICY
 
-error Policy_OnlyKernel(address caller_);
 error Policy_OnlyRole(Role role_);
 error Policy_ModuleDoesNotExist(Keycode keycode_);
 
@@ -23,12 +26,10 @@ error Kernel_ModuleAlreadyInstalled(Keycode module_);
 error Kernel_InvalidModuleUpgrade(Keycode module_);
 error Kernel_PolicyAlreadyApproved(address policy_);
 error Kernel_PolicyNotApproved(address policy_);
+error Kernel_InvalidMigration();
 error Kernel_AddressAlreadyHasRole(address addr_, Role role_);
 error Kernel_AddressDoesNotHaveRole(address addr_, Role role_);
 error Kernel_RoleDoesNotExist(Role role_);
-error Kernel_InvalidTargetNotAContract(address target_);
-error Kernel_InvalidKeycode(Keycode keycode_);
-error Kernel_InvalidRole(Role role_);
 
 // ######################## ~ GLOBAL TYPES ~ ########################
 
@@ -56,9 +57,7 @@ type Role is bytes32;
 
 // ######################## ~ MODULE ABSTRACT ~ ########################
 
-abstract contract Module {
-    event PermissionSet(bytes4 funcSelector_, address policy_, bool permission_);
-
+abstract contract KernelAdapter {
     Kernel public kernel;
 
     constructor(Kernel kernel_) {
@@ -66,9 +65,19 @@ abstract contract Module {
     }
 
     modifier onlyKernel() {
-        if (msg.sender != address(kernel)) revert Policy_OnlyKernel(msg.sender);
+        if (msg.sender != address(kernel)) revert KernelAdapter_OnlyKernel(msg.sender);
         _;
     }
+
+    function changeKernel(address newKernel_) external onlyKernel {
+        kernel = Kernel(newKernel_);
+    }
+}
+
+abstract contract Module {
+    event PermissionSet(bytes4 funcSelector_, address policy_, bool permission_);
+
+    constructor(Kernel kernel_) KernelAdapter(kernel_) {}
 
     modifier permissioned() {
         if (!kernel.modulePermissions(KEYCODE(), Policy(msg.sender), msg.sig))
@@ -91,17 +100,9 @@ abstract contract Module {
 
 abstract contract Policy {
 
-    Kernel public kernel;
     bool public isActive;
 
-    constructor(Kernel kernel_) {
-        kernel = kernel_;
-    }
-
-    modifier onlyKernel() {
-        if (msg.sender != address(kernel)) revert Policy_OnlyKernel(msg.sender);
-        _;
-    }
+    constructor(Kernel kernel_) KernelAdapter(kernel_) {}
 
     modifier onlyRole(bytes32 role_) {
         Role role = toRole(role_);
@@ -134,6 +135,7 @@ contract Kernel {
     // ######################## ~ DEPENDENCY MANAGEMENT ~ ########################
 
     // Module Management
+    Keycode[] allKeycodes;
     mapping(Keycode => Module) public getModuleForKeycode; // get contract for module keycode
     mapping(Module => Keycode) public getKeycodeForModule; // get module keycode for contract
     
@@ -226,6 +228,7 @@ contract Kernel {
 
         getModuleForKeycode[keycode] = newModule_;
         getKeycodeForModule[newModule_] = keycode;
+        allKeycodes.push(keycode);
 
         newModule_.INIT();
     }
@@ -297,6 +300,29 @@ contract Kernel {
 
         // Set policy status to inactive
         policy_.setActiveStatus(false);
+    }
+
+    // WARNING: THIS WILL BRICK THE KERNEL. All functionality will move to the new kernel.
+    // New kernel must add in all of the modules and policies via executeAction
+    function _migrateKernel(address newKernel_) internal {
+        if(newKernel_ == address(0)) revert Kernel_InvalidMigration();
+
+        uint256 keycodeLen = allKeycodes.length;
+        for (uint256 i; i < keycodeLen; ) {
+            Module module = Module(getModuleForKeycode[allKeycodes[i]]);
+            module.changeKernel(newKernel_);
+            unchecked {
+                ++i;
+            }
+        }
+
+        uint256 policiesLen = activePolicies.length;
+        for (uint256 j; j < policiesLen; ) {
+            activePolicies[j].changeKernel(newKernel_);
+            unchecked {
+                ++j;
+            }
+        }
     }
 
     function _reconfigurePolicies(Keycode keycode_) internal {
